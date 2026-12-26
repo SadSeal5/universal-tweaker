@@ -10,6 +10,30 @@ local function get_entity_prototypes()
   return {}
 end
 
+local function is_enemy_prototype(name, proto)
+  if proto and proto.subgroup and proto.subgroup.name == "enemies" then return true end
+  if name and string.find(name, "worm%-turret") then return true end
+  return false
+end
+
+local function format_power_from_jpt(jpt)
+  if type(jpt) ~= "number" then return tostring(jpt) end
+  local watts = jpt * 60
+  if watts >= 1e15 then
+    return string.format("%.2f PW", watts / 1e15)
+  elseif watts >= 1e12 then
+    return string.format("%.2f TW", watts / 1e12)
+  elseif watts >= 1e9 then
+    return string.format("%.2f GW", watts / 1e9)
+  elseif watts >= 1e6 then
+    return string.format("%.2f MW", watts / 1e6)
+  elseif watts >= 1e3 then
+    return string.format("%.2f kW", watts / 1e3)
+  else
+    return string.format("%.2f W", watts)
+  end
+end
+
 -- ============================================================================
 -- 1. /tweak-inspect Command
 -- ============================================================================
@@ -37,18 +61,23 @@ commands.add_command("tweak-inspect", {"command-help.tweak-inspect"}, function(c
     end
   end)
 
-  -- Crafting Speed
+  -- Crafting Speed (show effective and base if different)
   pcall(function()
-    local spd
+    local base_spd
     if p.get_crafting_speed and entity.quality then
-      spd = p:get_crafting_speed(entity.quality)
-    elseif entity.crafting_speed then
-      spd = entity.crafting_speed
+      base_spd = p:get_crafting_speed(entity.quality)
     elseif p.crafting_speed then
-      spd = p.crafting_speed
+      base_spd = p.crafting_speed
     end
-    if spd and spd > 0 then
-      player.print("  [color=yellow]Crafting Speed:[/color] " .. tostring(spd))
+    local eff_spd = entity.crafting_speed
+    if eff_spd and eff_spd > 0 then
+      if base_spd and math.abs(eff_spd - base_spd) > 0.0001 then
+        player.print("  [color=yellow]Crafting Speed:[/color] " .. string.format("%.3f", eff_spd) .. " [color=gray](Base: " .. string.format("%.3f", base_spd) .. ")[/color]")
+      else
+        player.print("  [color=yellow]Crafting Speed:[/color] " .. tostring(eff_spd))
+      end
+    elseif base_spd and base_spd > 0 then
+      player.print("  [color=yellow]Crafting Speed:[/color] " .. tostring(base_spd))
     end
   end)
 
@@ -67,10 +96,15 @@ commands.add_command("tweak-inspect", {"command-help.tweak-inspect"}, function(c
     end)
   end
 
-  -- Mining Search Radius
+  -- Mining Search Radius (quality-aware in Factorio 2.0/2.1)
   if entity.type == "mining-drill" then
     pcall(function()
-      local rad = p.resource_searching_radius
+      local rad
+      if p.get_mining_drill_radius and entity.quality then
+        rad = p:get_mining_drill_radius(entity.quality)
+      elseif p.resource_searching_radius then
+        rad = p.resource_searching_radius
+      end
       if rad and rad > 0 then
         player.print("  [color=yellow]Mining Search Radius:[/color] " .. tostring(rad))
       end
@@ -92,18 +126,23 @@ commands.add_command("tweak-inspect", {"command-help.tweak-inspect"}, function(c
     end)
   end
 
-  -- Base Productivity
+  -- Base & Effective Productivity
   pcall(function()
-    local prod
+    local base_prod = 0
     if p.effect_receiver and p.effect_receiver.base_effect and p.effect_receiver.base_effect.productivity then
-      prod = p.effect_receiver.base_effect.productivity
-    elseif entity.productivity_bonus and entity.productivity_bonus > 0 then
-      prod = entity.productivity_bonus
-    elseif p.base_productivity and p.base_productivity > 0 then
-      prod = p.base_productivity
+      base_prod = p.effect_receiver.base_effect.productivity
+    elseif p.base_productivity then
+      base_prod = p.base_productivity
     end
-    if prod and prod > 0 then
-      player.print("  [color=yellow]Base Productivity:[/color] +" .. string.format("%.1f%%", prod * 100))
+    local eff_prod = entity.productivity_bonus or 0
+    if base_prod > 0 then
+      if eff_prod > 0 and math.abs(eff_prod - base_prod) > 0.0001 then
+        player.print("  [color=yellow]Base Productivity:[/color] +" .. string.format("%.1f%%", base_prod * 100) .. " [color=gray](Total: +" .. string.format("%.1f%%", eff_prod * 100) .. ")[/color]")
+      else
+        player.print("  [color=yellow]Base Productivity:[/color] +" .. string.format("%.1f%%", base_prod * 100))
+      end
+    elseif eff_prod > 0 then
+      player.print("  [color=yellow]Productivity Bonus:[/color] +" .. string.format("%.1f%%", eff_prod * 100))
     end
   end)
 
@@ -114,24 +153,9 @@ commands.add_command("tweak-inspect", {"command-help.tweak-inspect"}, function(c
       nrg = p:get_max_energy_usage(entity.quality)
     elseif p.max_energy_usage then
       nrg = p.max_energy_usage
-    elseif p.energy_usage then
-      nrg = p.energy_usage
     end
     if nrg and nrg > 0 then
-      local nrg_str
-      if type(nrg) == "number" then
-        local watts = nrg * 60
-        if watts >= 1e6 then
-          nrg_str = string.format("%.2f MW", watts / 1e6)
-        elseif watts >= 1e3 then
-          nrg_str = string.format("%.2f kW", watts / 1e3)
-        else
-          nrg_str = string.format("%.2f W", watts)
-        end
-      else
-        nrg_str = tostring(nrg)
-      end
-      player.print("  [color=yellow]Max Energy Usage:[/color] " .. nrg_str)
+      player.print("  [color=yellow]Max Energy Usage:[/color] " .. format_power_from_jpt(nrg))
     end
   end)
 
@@ -140,20 +164,7 @@ commands.add_command("tweak-inspect", {"command-help.tweak-inspect"}, function(c
     if p.electric_energy_source_prototype and p.electric_energy_source_prototype.drain then
       local drn = p.electric_energy_source_prototype.drain
       if drn and drn > 0 then
-        local drn_str
-        if type(drn) == "number" then
-          local watts = drn * 60
-          if watts >= 1e6 then
-            drn_str = string.format("%.2f MW", watts / 1e6)
-          elseif watts >= 1e3 then
-            drn_str = string.format("%.2f kW", watts / 1e3)
-          else
-            drn_str = string.format("%.2f W", watts)
-          end
-        else
-          drn_str = tostring(drn)
-        end
-        player.print("  [color=yellow]Passive Drain:[/color] " .. drn_str)
+        player.print("  [color=yellow]Passive Drain:[/color] " .. format_power_from_jpt(drn))
       end
     end
   end)
@@ -179,10 +190,20 @@ commands.add_command("tweak-inspect", {"command-help.tweak-inspect"}, function(c
     end
   end)
 
-  -- Attack parameters (Turrets / Combat)
+  -- Attack parameters (Turrets / Artillery / Combat)
   pcall(function()
-    if p.attack_parameters then
-      local ap = p.attack_parameters
+    local ap = p.attack_parameters
+    if not ap and p.indexed_guns and p.indexed_guns[1] then
+      ap = p.indexed_guns[1].attack_parameters
+    elseif not ap and p.guns then
+      for _, gun_proto in pairs(p.guns) do
+        if gun_proto and gun_proto.attack_parameters then
+          ap = gun_proto.attack_parameters
+          break
+        end
+      end
+    end
+    if ap then
       local range_str = ap.range and tostring(ap.range) or "N/A"
       local cooldown_str = ap.cooldown and tostring(ap.cooldown) or "N/A"
       local dmg_mod_str = ap.damage_modifier and tostring(ap.damage_modifier) or "1.0"
@@ -210,7 +231,7 @@ commands.add_command("tweak-help", {"command-help.tweak-help"}, function(cmd)
   out("[color=yellow]Custom Overrides DSL Syntax:[/color]")
   out("  [color=white]name: key=value, key=value; name2: key=value[/color]")
   out("[color=yellow]Supported Keys:[/color]")
-  out("  [color=cyan]speed[/color]: Crafting / mining / researching speed")
+  out("  [color=cyan]speed[/color]: Crafting / mining / researching / belt speed")
   out("  [color=cyan]energy[/color]: Multiplier (e.g. 0.5) or exact value (e.g. 150kW)")
   out("  [color=cyan]pollution[/color]: Pollution multiplier (e.g. 0.5 or 0)")
   out("  [color=cyan]modules[/color]: Number of module slots (e.g. 6)")
@@ -226,7 +247,7 @@ commands.add_command("tweak-help", {"command-help.tweak-help"}, function(cmd)
   out("  [color=gray]Weapons:[/color] laser-turret: damage=3, range=40; gun-turret: firerate=2, range=25")
   out("[color=yellow]Runtime Commands:[/color]")
   out("  [color=green]/tweak-inspect[/color]: Inspect stats of entity under mouse cursor.")
-  out("  [color=green]/tweak-bonus <category> <value>[/color]: Set live force bonuses (crafting, mining, lab, turret).")
+  out("  [color=green]/tweak-bonus <category> <value>[/color]: Set live force bonuses (crafting/mining = manual hand speed, lab, turret).")
   out("[color=gray]Note: Startup settings require game restart/reload; /tweak-bonus works immediately in-game.[/color]")
 end)
 
@@ -253,12 +274,35 @@ commands.add_command("tweak-bonus", {"command-help.tweak-bonus"}, function(cmd)
     end
   end
 
+  local turret_types = {["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true, ["turret"] = true, ["artillery-turret"] = true}
+
   local param = cmd.parameter
   if not param or param == "" then
     out("[color=orange][Universal Tweaker] Live Force Modifiers for force: " .. force.name .. "[/color]")
-    out("  [color=yellow]Crafting Speed Bonus:[/color] " .. string.format("+%.1f%%", (force.manual_crafting_speed_modifier or 0) * 100))
-    out("  [color=yellow]Mining Speed Bonus:[/color] " .. string.format("+%.1f%%", (force.manual_mining_speed_modifier or 0) * 100))
-    out("  [color=yellow]Lab Speed Bonus:[/color] " .. string.format("+%.1f%%", (force.laboratory_speed_modifier or 0) * 100))
+    out("  [color=yellow]Manual Crafting Speed Bonus:[/color] " .. string.format("%+.1f%%", (force.manual_crafting_speed_modifier or 0) * 100))
+    out("  [color=yellow]Manual Mining Speed Bonus:[/color] " .. string.format("%+.1f%%", (force.manual_mining_speed_modifier or 0) * 100))
+    out("  [color=yellow]Lab Speed Bonus:[/color] " .. string.format("%+.1f%%", (force.laboratory_speed_modifier or 0) * 100))
+    local sample_turrets = {}
+    local entity_protos = get_entity_prototypes()
+    for name, proto in pairs(entity_protos) do
+      if turret_types[proto.type] and not is_enemy_prototype(name, proto) then
+        local ok, mod = pcall(function() return force.get_turret_attack_modifier(name) end)
+        if ok and mod and math.abs(mod) > 0.0001 then
+          table.insert(sample_turrets, name .. "=" .. string.format("%+.1f%%", mod * 100))
+        end
+      end
+    end
+    if #sample_turrets > 0 then
+      table.sort(sample_turrets)
+      local shown = {}
+      for i = 1, math.min(#sample_turrets, 5) do
+        table.insert(shown, sample_turrets[i])
+      end
+      local suffix = (#sample_turrets > 5) and (" (+" .. tostring(#sample_turrets - 5) .. " more)") or ""
+      out("  [color=yellow]Turret Attack Bonuses:[/color] " .. table.concat(shown, ", ") .. suffix)
+    else
+      out("  [color=yellow]Turret Attack Bonuses:[/color] +0.0%")
+    end
     out("[color=gray]Usage: /tweak-bonus <crafting|mining|lab|turret> <bonus_value>[/color]")
     out("[color=gray]Example: /tweak-bonus crafting 2.0   (sets +200% manual crafting speed)[/color]")
     return
@@ -278,39 +322,40 @@ commands.add_command("tweak-bonus", {"command-help.tweak-bonus"}, function(cmd)
 
   cat = string.lower(cat)
   if cat == "crafting" then
-    local ok = pcall(function() force.manual_crafting_speed_modifier = val end)
+    local ok, err = pcall(function() force.manual_crafting_speed_modifier = val end)
     if ok then
-      out("[color=green][Universal Tweaker] Set manual crafting speed bonus to +" .. tostring(val * 100) .. "%[/color]")
+      out("[color=green][Universal Tweaker] Set manual crafting speed bonus to " .. string.format("%+.1f%%", val * 100) .. "[/color]")
     else
-      out("[color=red][Universal Tweaker] Failed to set manual crafting speed bonus.[/color]")
+      out("[color=red][Universal Tweaker] Failed to set manual crafting speed bonus: " .. tostring(err) .. "[/color]")
     end
   elseif cat == "mining" then
-    local ok = pcall(function() force.manual_mining_speed_modifier = val end)
+    local ok, err = pcall(function() force.manual_mining_speed_modifier = val end)
     if ok then
-      out("[color=green][Universal Tweaker] Set manual mining speed bonus to +" .. tostring(val * 100) .. "%[/color]")
+      out("[color=green][Universal Tweaker] Set manual mining speed bonus to " .. string.format("%+.1f%%", val * 100) .. "[/color]")
     else
-      out("[color=red][Universal Tweaker] Failed to set manual mining speed bonus.[/color]")
+      out("[color=red][Universal Tweaker] Failed to set manual mining speed bonus: " .. tostring(err) .. "[/color]")
     end
   elseif cat == "lab" then
-    local ok = pcall(function() force.laboratory_speed_modifier = val end)
+    local ok, err = pcall(function() force.laboratory_speed_modifier = val end)
     if ok then
-      out("[color=green][Universal Tweaker] Set lab research speed bonus to +" .. tostring(val * 100) .. "%[/color]")
+      out("[color=green][Universal Tweaker] Set lab research speed bonus to " .. string.format("%+.1f%%", val * 100) .. "[/color]")
     else
-      out("[color=red][Universal Tweaker] Failed to set lab research speed bonus.[/color]")
+      out("[color=red][Universal Tweaker] Failed to set lab research speed bonus: " .. tostring(err) .. "[/color]")
     end
   elseif cat == "turret" then
     local count = 0
-    local turret_types = {["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true, ["turret"] = true, ["artillery-turret"] = true}
     local entity_protos = get_entity_prototypes()
     for name, proto in pairs(entity_protos) do
-      if turret_types[proto.type] then
-        pcall(function()
+      if turret_types[proto.type] and not is_enemy_prototype(name, proto) then
+        local ok = pcall(function()
           force.set_turret_attack_modifier(name, val)
-          count = count + 1
         end)
+        if ok then
+          count = count + 1
+        end
       end
     end
-    out("[color=green][Universal Tweaker] Updated attack modifier for " .. tostring(count) .. " turret types to +" .. tostring(val * 100) .. "%[/color]")
+    out("[color=green][Universal Tweaker] Updated attack modifier for " .. tostring(count) .. " turret types to " .. string.format("%+.1f%%", val * 100) .. "[/color]")
   else
     out("[color=red][Universal Tweaker] Unknown category '" .. cat .. "'. Choose from: crafting, mining, lab, turret.[/color]")
   end

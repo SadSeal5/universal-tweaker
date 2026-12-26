@@ -11,19 +11,45 @@ end
 -- ============================================================================
 -- 1. Parse Energy Strings and Format
 -- ============================================================================
+local energy_multipliers = {
+  k = 1e3, K = 1e3,
+  M = 1e6,
+  G = 1e9,
+  T = 1e12,
+  P = 1e15,
+  E = 1e18,
+  Z = 1e21,
+  Y = 1e24,
+  R = 1e27,
+  Q = 1e30
+}
+
+local energy_prefixes = {
+  { 1e30, "Q" },
+  { 1e27, "R" },
+  { 1e24, "Y" },
+  { 1e21, "Z" },
+  { 1e18, "E" },
+  { 1e15, "P" },
+  { 1e12, "T" },
+  { 1e9,  "G" },
+  { 1e6,  "M" },
+  { 1e3,  "k" }
+}
+
 local function parse_energy(str)
   if type(str) ~= "string" then return nil end
-  local num_str, prefix, unit = string.match(str, "^%s*([%d%.eE+-]+)%s*([kKMGTPE]?)([wWjJ]?)%s*$")
+  -- Match scientific notation first so 'E' in '100EW' is parsed as Exa, not an incomplete exponent
+  local num_str, prefix, unit = string.match(str, "^%s*(%d+%.?%d*[eE][+-]?%d+)%s*([kKMGTPEZYRQ]?)([wWjJ]?)%s*$")
+  if not num_str then
+    num_str, prefix, unit = string.match(str, "^%s*(%d*%.?%d+)%s*([kKMGTPEZYRQ]?)([wWjJ]?)%s*$")
+  end
   if not num_str then return nil end
   local num = tonumber(num_str)
   if not num then return nil end
   local multiplier = 1
-  local p = string.upper(prefix or "")
-  if p == "K" then multiplier = 1e3
-  elseif p == "M" then multiplier = 1e6
-  elseif p == "G" then multiplier = 1e9
-  elseif p == "T" then multiplier = 1e12
-  elseif p == "P" then multiplier = 1e15
+  if prefix and prefix ~= "" then
+    multiplier = energy_multipliers[prefix] or energy_multipliers[string.upper(prefix)] or 1
   end
   local u = string.upper(unit or "")
   if u ~= "J" then u = "W" end
@@ -32,6 +58,9 @@ end
 
 local function format_energy(value, unit)
   unit = unit or "W"
+  if value <= 0 then
+    return "0" .. unit
+  end
   if value < 0.001 then
     return "0.001" .. unit
   end
@@ -43,21 +72,22 @@ local function format_energy(value, unit)
     return s
   end
 
-  if value >= 1e9 then
-    return format_num(value / 1e9) .. "G" .. unit
-  elseif value >= 1e6 then
-    return format_num(value / 1e6) .. "M" .. unit
-  elseif value >= 1e3 then
-    return format_num(value / 1e3) .. "k" .. unit
-  else
-    return format_num(value) .. unit
+  for _, entry in ipairs(energy_prefixes) do
+    local threshold, pfx = entry[1], entry[2]
+    if value >= threshold then
+      return format_num(value / threshold) .. pfx .. unit
+    end
   end
+  return format_num(value) .. unit
 end
 
 local function scale_energy(str, mult)
   if not str or mult == 1.0 then return str end
   local val, unit = parse_energy(str)
   if not val then return str end
+  if val == 0 and mult >= 0 then
+    return "0" .. unit
+  end
   if mult <= 0 or (val * mult) < 0.001 then
     return "0.001" .. unit
   end
@@ -68,25 +98,48 @@ end
 -- ============================================================================
 -- 2. Pollution Scaling
 -- ============================================================================
-local function scale_pollution(proto, mult)
+local function scale_pollution(proto, mult, seen_energy_sources)
   if not proto or mult == 1.0 then return end
   local es = proto.energy_source
-  if es and es.emissions_per_minute then
-    if type(es.emissions_per_minute) == "table" then
-      for k, v in pairs(es.emissions_per_minute) do
-        if type(v) == "number" then
-          es.emissions_per_minute[k] = v * mult
-        end
+  if not es or not es.emissions_per_minute then return end
+  if seen_energy_sources then
+    if seen_energy_sources[es] then return end
+    seen_energy_sources[es] = true
+  end
+  if type(es.emissions_per_minute) == "table" then
+    for k, v in pairs(es.emissions_per_minute) do
+      if type(v) == "number" then
+        es.emissions_per_minute[k] = v * mult
       end
-    elseif type(es.emissions_per_minute) == "number" then
-      es.emissions_per_minute = es.emissions_per_minute * mult
     end
+  elseif type(es.emissions_per_minute) == "number" then
+    es.emissions_per_minute = es.emissions_per_minute * mult
   end
 end
 
 -- ============================================================================
 -- 3. Module Slots & Allowed Effects
 -- ============================================================================
+local function has_quality_mod()
+  if mods and mods["quality"] then return true end
+  if feature_flags and feature_flags["quality"] then return true end
+  if data and data.raw and data.raw["quality"] then
+    for name, _ in pairs(data.raw["quality"]) do
+      if name ~= "normal" and name ~= "quality-unknown" then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function is_enemy_entity(proto)
+  if not proto then return false end
+  if proto.subgroup == "enemies" then return true end
+  if proto.name and string.find(proto.name, "worm%-turret") then return true end
+  return false
+end
+
 local function ensure_module_effects(proto)
   if not proto then return end
 
@@ -94,6 +147,7 @@ local function ensure_module_effects(proto)
     proto.allowed_effects = { proto.allowed_effects }
   end
 
+  local quality_enabled = has_quality_mod()
   local target_effects
   if proto.type == "beacon" then
     target_effects = {"consumption", "speed", "pollution"}
@@ -102,7 +156,7 @@ local function ensure_module_effects(proto)
     if proto.name ~= "recycler" then
       table.insert(target_effects, "productivity")
     end
-    if (mods and mods["quality"]) or (data and data.raw and data.raw["quality"]) then
+    if quality_enabled then
       table.insert(target_effects, "quality")
     end
   end
@@ -116,13 +170,15 @@ local function ensure_module_effects(proto)
     local has = {}
     local filtered = {}
     for _, eff in ipairs(proto.allowed_effects) do
-      if proto.type == "beacon" and (eff == "productivity" or eff == "quality") then
+      if type(eff) ~= "string" then
+        -- Skip non-string entries
+      elseif proto.type == "beacon" and (eff == "productivity" or eff == "quality") then
         -- Never allow productivity or quality on beacons
       elseif proto.name == "recycler" and eff == "productivity" then
         -- Never allow productivity on recycler
-      elseif eff == "quality" and not ((mods and mods["quality"]) or (data and data.raw and data.raw["quality"])) then
+      elseif eff == "quality" and not quality_enabled then
         -- Never allow quality if quality mod is not enabled
-      else
+      elseif not has[eff] then
         table.insert(filtered, eff)
         has[eff] = true
       end
@@ -157,10 +213,23 @@ end
 -- ============================================================================
 -- 5. Attack Parameters & Beam Weapons Scaling
 -- ============================================================================
+local function get_attack_parameters(proto)
+  if not proto then return nil end
+  if proto.attack_parameters then
+    return proto.attack_parameters
+  end
+  if proto.gun and type(proto.gun) == "string" and data.raw.gun and data.raw.gun[proto.gun] then
+    return data.raw.gun[proto.gun].attack_parameters
+  end
+  return nil
+end
+
 local function update_beam_deliveries(ap, new_range)
   if not ap or not ap.ammo_type then return end
+  local seen = {}
   local function scan(node)
-    if type(node) ~= "table" then return end
+    if type(node) ~= "table" or seen[node] then return end
+    seen[node] = true
     if node.type == "beam" then
       node.max_length = new_range
     end
@@ -192,28 +261,6 @@ end
 -- ============================================================================
 -- 6. Recursive Damage Scaling for Ammo & Deliveries
 -- ============================================================================
-local function scale_damage_effects(node, mult, seen_damage)
-  if type(node) ~= "table" then return end
-  seen_damage = seen_damage or {}
-  if seen_damage[node] then return end
-  seen_damage[node] = true
-
-  if node.type == "damage" then
-    if type(node.damage) == "table" and type(node.damage.amount) == "number" then
-      node.damage.amount = node.damage.amount * mult
-      seen_damage[node.damage] = true
-    elseif type(node.amount) == "number" then
-      node.amount = node.amount * mult
-    end
-  end
-
-  for _, v in pairs(node) do
-    if type(v) == "table" then
-      scale_damage_effects(v, mult, seen_damage)
-    end
-  end
-end
-
 local function scan_and_scale_deliveries(node, mult, seen_deliveries, seen_damage, seen_entities)
   if type(node) ~= "table" then return end
   seen_deliveries = seen_deliveries or {}
@@ -222,15 +269,27 @@ local function scan_and_scale_deliveries(node, mult, seen_deliveries, seen_damag
   if seen_deliveries[node] then return end
   seen_deliveries[node] = true
 
-  scale_damage_effects(node, mult, seen_damage)
+  -- Scale direct damage effect on this node once
+  if node.type == "damage" and not seen_damage[node] then
+    seen_damage[node] = true
+    if type(node.damage) == "table" and type(node.damage.amount) == "number" then
+      if not seen_damage[node.damage] then
+        seen_damage[node.damage] = true
+        node.damage.amount = node.damage.amount * mult
+      end
+    elseif type(node.amount) == "number" then
+      node.amount = node.amount * mult
+    end
+  end
 
-  -- Check if node has a projectile, stream, or beam reference
-  if node.projectile and type(node.projectile) == "string" and data.raw.projectile and data.raw.projectile[node.projectile] then
-    local proj = data.raw.projectile[node.projectile]
-    if not seen_entities[proj] then
+  -- Follow referenced projectile (including artillery-projectile), stream, beam, and chain prototypes recursively
+  if node.projectile and type(node.projectile) == "string" then
+    local proj = (data.raw.projectile and data.raw.projectile[node.projectile])
+      or (data.raw["artillery-projectile"] and data.raw["artillery-projectile"][node.projectile])
+    if proj and not seen_entities[proj] then
       seen_entities[proj] = true
-      if proj.action then scale_damage_effects(proj.action, mult, seen_damage) end
-      if proj.final_action then scale_damage_effects(proj.final_action, mult, seen_damage) end
+      if proj.action then scan_and_scale_deliveries(proj.action, mult, seen_deliveries, seen_damage, seen_entities) end
+      if proj.final_action then scan_and_scale_deliveries(proj.final_action, mult, seen_deliveries, seen_damage, seen_entities) end
     end
   end
 
@@ -238,7 +297,7 @@ local function scan_and_scale_deliveries(node, mult, seen_deliveries, seen_damag
     local strm = data.raw.stream[node.stream]
     if not seen_entities[strm] then
       seen_entities[strm] = true
-      if strm.action then scale_damage_effects(strm.action, mult, seen_damage) end
+      if strm.action then scan_and_scale_deliveries(strm.action, mult, seen_deliveries, seen_damage, seen_entities) end
     end
   end
 
@@ -246,7 +305,15 @@ local function scan_and_scale_deliveries(node, mult, seen_deliveries, seen_damag
     local bm = data.raw.beam[node.beam]
     if not seen_entities[bm] then
       seen_entities[bm] = true
-      if bm.action then scale_damage_effects(bm.action, mult, seen_damage) end
+      if bm.action then scan_and_scale_deliveries(bm.action, mult, seen_deliveries, seen_damage, seen_entities) end
+    end
+  end
+
+  if node.chain and type(node.chain) == "string" and data.raw["chain-active-trigger"] and data.raw["chain-active-trigger"][node.chain] then
+    local chain = data.raw["chain-active-trigger"][node.chain]
+    if not seen_entities[chain] then
+      seen_entities[chain] = true
+      if chain.action then scan_and_scale_deliveries(chain.action, mult, seen_deliveries, seen_damage, seen_entities) end
     end
   end
 
@@ -306,6 +373,13 @@ end
 local function parse_and_apply_dsl(dsl_str, tag)
   if not dsl_str or dsl_str == "" then return end
 
+  local energy_fields = {
+    "energy_usage", "energy_consumption", "consumption", "charging_energy",
+    "energy_per_movement", "energy_per_rotation", "heating_energy",
+    "crane_energy_usage", "active_energy_usage", "passive_energy_usage",
+    "arm_energy_usage", "arm_slow_energy_usage", "energy_per_shot"
+  }
+
   for entry in string.gmatch(dsl_str, "([^;]+)") do
     local ok, err = pcall(function()
       local name, props_str = string.match(entry, "^%s*([^:]+)%s*:%s*(.+)$")
@@ -326,60 +400,102 @@ local function parse_and_apply_dsl(dsl_str, tag)
         return
       end
 
-      for k, v in string.gmatch(props_str, "([%a_]+)%s*=%s*([%d%.eE+-]+%w*)") do
-        k = string.lower(string.match(k, "^%s*(.-)%s*$"))
-        v = string.match(v, "^%s*(.-)%s*$")
-        local num = tonumber(v)
+      local ap = get_attack_parameters(proto)
 
-        if k == "speed" and num and num >= 0.01 then
-          if proto.crafting_speed then proto.crafting_speed = num end
-          if proto.mining_speed then proto.mining_speed = num end
-          if proto.researching_speed then proto.researching_speed = num end
-        elseif k == "energy" then
-          local energy_fields = {"energy_usage", "energy_consumption", "consumption", "charging_energy", "energy_per_movement", "energy_per_rotation"}
-          local scaled_any = false
-          for _, f in ipairs(energy_fields) do
-            if proto[f] then
-              if num then
-                proto[f] = scale_energy(proto[f], num)
-              else
-                proto[f] = v
-              end
-              scaled_any = true
-            end
+      for pair in string.gmatch(props_str, "([^,]+)") do
+        local k, v = string.match(pair, "^%s*([%a_]+)%s*=%s*(.-)%s*$")
+        if not k or v == "" then
+          local trimmed = string.match(pair, "^%s*(.-)%s*$")
+          if trimmed and trimmed ~= "" then
+            log("[Universal Tweaker] Warning (" .. tag .. "): Invalid property syntax '" .. trimmed .. "' on '" .. name .. "'")
           end
-          if not scaled_any then
-            if proto.energy_source or proto.energy_usage then
-              if num then
-                proto.energy_usage = scale_energy(proto.energy_usage or "100kW", num)
-              else
-                proto.energy_usage = v
-              end
-            end
-          end
-        elseif k == "pollution" and num then
-          scale_pollution(proto, num)
-        elseif k == "modules" and num and num >= 0 then
-          proto.module_slots = math.floor(num)
-          ensure_module_effects(proto)
-        elseif k == "prod" and num then
-          set_base_productivity(proto, num)
-        elseif k == "health" and num and num >= 1 then
-          proto.max_health = math.floor(num)
-        elseif k == "radius" and num and num >= 0 then
-          proto.resource_searching_radius = num
-        elseif k == "range" and num and proto.attack_parameters then
-          local min_r = (proto.attack_parameters.min_range or 0) + 0.1
-          proto.attack_parameters.range = math.max(min_r, num)
-          update_beam_deliveries(proto.attack_parameters, proto.attack_parameters.range)
-        elseif k == "damage" and num and proto.attack_parameters then
-          proto.attack_parameters.damage_modifier = num
-        elseif k == "cooldown" and num and proto.attack_parameters then
-          proto.attack_parameters.cooldown = math.max(1, math.floor(num))
-        elseif k == "firerate" and num and num > 0 and proto.attack_parameters and proto.attack_parameters.cooldown then
-          proto.attack_parameters.cooldown = math.max(1, math.floor(proto.attack_parameters.cooldown / num + 0.5))
         else
-          log("[Universal Tweaker] Warning (" .. tag .. "): Unknown or invalid key '" .. tostring(k) .. "' on '" .. name .. "'")
+          k = string.lower(k)
+          local num = tonumber(v)
+
+          if k == "speed" and num and num > 0 then
+            local applied = false
+            if proto.crafting_speed and num >= 0.01 then proto.crafting_speed = num; applied = true end
+            if proto.mining_speed and num >= 0.01 then proto.mining_speed = num; applied = true end
+            if proto.researching_speed and num >= 0.01 then proto.researching_speed = num; applied = true end
+            if not applied and proto.speed then proto.speed = num; applied = true end
+            if not applied then
+              log("[Universal Tweaker] Warning (" .. tag .. "): No valid speed field on '" .. name .. "' for speed=" .. v)
+            end
+          elseif k == "energy" then
+            local target_val, target_unit
+            if not num then
+              target_val, target_unit = parse_energy(v)
+              if not target_val then
+                log("[Universal Tweaker] Warning (" .. tag .. "): Invalid energy value '" .. v .. "' on '" .. name .. "'")
+              end
+            end
+
+            if num or target_val then
+              local applied_any = false
+              for _, f in ipairs(energy_fields) do
+                if proto[f] then
+                  if num then
+                    proto[f] = scale_energy(proto[f], num)
+                    applied_any = true
+                  else
+                    local _, field_unit = parse_energy(proto[f])
+                    if not field_unit or field_unit == target_unit then
+                      proto[f] = v
+                      applied_any = true
+                    end
+                  end
+                end
+              end
+              if proto.energy_source and proto.energy_source.drain then
+                if num then
+                  proto.energy_source.drain = scale_energy(proto.energy_source.drain, num)
+                  applied_any = true
+                elseif not applied_any then
+                  local _, field_unit = parse_energy(proto.energy_source.drain)
+                  if not field_unit or field_unit == target_unit then
+                    proto.energy_source.drain = v
+                    applied_any = true
+                  end
+                end
+              end
+              if not applied_any then
+                log("[Universal Tweaker] Warning (" .. tag .. "): No matching energy field on '" .. name .. "' for energy=" .. v)
+              end
+            end
+          elseif k == "pollution" and num then
+            scale_pollution(proto, num)
+          elseif k == "modules" and num and num >= 0 then
+            proto.module_slots = math.floor(num)
+            if proto.module_slots > 0 then
+              ensure_module_effects(proto)
+            end
+          elseif k == "prod" and num then
+            if proto.name ~= "recycler" then
+              set_base_productivity(proto, num)
+            else
+              log("[Universal Tweaker] Warning (" .. tag .. "): Productivity is not allowed on 'recycler'")
+            end
+          elseif k == "health" and num and num >= 1 then
+            proto.max_health = math.floor(num)
+          elseif k == "radius" and num and num >= 0 and proto.resource_searching_radius then
+            proto.resource_searching_radius = num
+          elseif k == "range" and num and ap then
+            local min_r = (ap.min_range or 0) + 0.1
+            ap.range = math.max(min_r, num)
+            update_beam_deliveries(ap, ap.range)
+            if proto.prepare_range and ap.range and proto.prepare_range < ap.range and ap.range <= 250 then
+              proto.prepare_range = ap.range
+            end
+          elseif k == "damage" and num and ap then
+            ap.damage_modifier = num
+          elseif k == "cooldown" and num and ap then
+            ap.cooldown = math.max(1, math.floor(num))
+          elseif k == "firerate" and num and num > 0 and ap and ap.cooldown then
+            ap.cooldown = math.max(1, math.floor(ap.cooldown / num + 0.5))
+          else
+            log("[Universal Tweaker] Warning (" .. tag .. "): Unknown or invalid key '" .. tostring(k) .. "=" .. tostring(v) .. "' on '" .. name .. "'")
+          end
         end
       end
     end)
@@ -483,46 +599,66 @@ if data.raw["beacon"] and extra_module_slots > 0 then
 end
 
 -- 9e. Global Energy Multiplier, Pollution Multiplier, and Building Health
+local seen_drain_sources = {}
+local seen_pollution_sources = {}
 for _, cat in ipairs(building_categories) do
   if data.raw[cat] then
     for _, entity in pairs(data.raw[cat]) do
-      -- Energy (scales consumption/draw only; power production is preserved)
-      if energy_mult ~= 1.0 then
-        if entity.energy_usage then
-          entity.energy_usage = scale_energy(entity.energy_usage, energy_mult)
+      if not is_enemy_entity(entity) then
+        -- Energy (scales consumption/draw only; power production is preserved)
+        if energy_mult ~= 1.0 then
+          if entity.energy_usage then
+            entity.energy_usage = scale_energy(entity.energy_usage, energy_mult)
+          end
+          if entity.energy_consumption then
+            entity.energy_consumption = scale_energy(entity.energy_consumption, energy_mult)
+          end
+          if entity.consumption then
+            entity.consumption = scale_energy(entity.consumption, energy_mult)
+          end
+          if entity.charging_energy then
+            entity.charging_energy = scale_energy(entity.charging_energy, energy_mult)
+          end
+          if entity.energy_per_movement then
+            entity.energy_per_movement = scale_energy(entity.energy_per_movement, energy_mult)
+          end
+          if entity.energy_per_rotation then
+            entity.energy_per_rotation = scale_energy(entity.energy_per_rotation, energy_mult)
+          end
+          if entity.heating_energy then
+            entity.heating_energy = scale_energy(entity.heating_energy, energy_mult)
+          end
+          if entity.crane_energy_usage then
+            entity.crane_energy_usage = scale_energy(entity.crane_energy_usage, energy_mult)
+          end
+          if entity.active_energy_usage then
+            entity.active_energy_usage = scale_energy(entity.active_energy_usage, energy_mult)
+          end
+          if entity.passive_energy_usage then
+            entity.passive_energy_usage = scale_energy(entity.passive_energy_usage, energy_mult)
+          end
+          if entity.arm_energy_usage then
+            entity.arm_energy_usage = scale_energy(entity.arm_energy_usage, energy_mult)
+          end
+          if entity.arm_slow_energy_usage then
+            entity.arm_slow_energy_usage = scale_energy(entity.arm_slow_energy_usage, energy_mult)
+          end
+          if entity.energy_per_shot then
+            entity.energy_per_shot = scale_energy(entity.energy_per_shot, energy_mult)
+          end
+          if entity.energy_source and entity.energy_source.drain and not seen_drain_sources[entity.energy_source] then
+            seen_drain_sources[entity.energy_source] = true
+            entity.energy_source.drain = scale_energy(entity.energy_source.drain, energy_mult)
+          end
         end
-        if entity.energy_consumption then
-          entity.energy_consumption = scale_energy(entity.energy_consumption, energy_mult)
+        -- Pollution
+        if pollution_mult ~= 1.0 then
+          scale_pollution(entity, pollution_mult, seen_pollution_sources)
         end
-        if entity.consumption then
-          entity.consumption = scale_energy(entity.consumption, energy_mult)
+        -- Health
+        if building_health_mult ~= 1.0 and entity.max_health then
+          entity.max_health = math.max(1, math.floor(entity.max_health * building_health_mult + 0.5))
         end
-        if entity.charging_energy then
-          entity.charging_energy = scale_energy(entity.charging_energy, energy_mult)
-        end
-        if entity.energy_per_movement then
-          entity.energy_per_movement = scale_energy(entity.energy_per_movement, energy_mult)
-        end
-        if entity.energy_per_rotation then
-          entity.energy_per_rotation = scale_energy(entity.energy_per_rotation, energy_mult)
-        end
-        if entity.heating_energy then
-          entity.heating_energy = scale_energy(entity.heating_energy, energy_mult)
-        end
-        if entity.crane_energy_usage then
-          entity.crane_energy_usage = scale_energy(entity.crane_energy_usage, energy_mult)
-        end
-        if entity.energy_source and entity.energy_source.drain then
-          entity.energy_source.drain = scale_energy(entity.energy_source.drain, energy_mult)
-        end
-      end
-      -- Pollution
-      if pollution_mult ~= 1.0 then
-        scale_pollution(entity, pollution_mult)
-      end
-      -- Health
-      if building_health_mult ~= 1.0 and entity.max_health then
-        entity.max_health = math.max(1, math.floor(entity.max_health * building_health_mult + 0.5))
       end
     end
   end
@@ -539,19 +675,41 @@ local turret_range_mult  = get_setting("ut-global-turret-range", 1.0)
 local turret_firerate_mult=get_setting("ut-global-turret-firerate", 1.0)
 local ammo_damage_mult   = get_setting("ut-global-ammo-damage", 1.0)
 
--- Guns
-if data.raw["gun"] then
-  for _, gun in pairs(data.raw["gun"]) do
-    scale_attack_parameters(gun.attack_parameters, gun_damage_mult, gun_range_mult, gun_firerate_mult)
+-- Track guns mounted on artillery turrets so they follow turret settings instead of handheld gun settings
+local turret_guns = {}
+if data.raw["artillery-turret"] then
+  for _, turret in pairs(data.raw["artillery-turret"]) do
+    if turret.gun and type(turret.gun) == "string" then
+      turret_guns[turret.gun] = true
+    end
   end
 end
 
--- Turrets
+-- Guns (handheld / non-artillery-turret)
+if data.raw["gun"] then
+  for name, gun in pairs(data.raw["gun"]) do
+    if not turret_guns[name] then
+      scale_attack_parameters(gun.attack_parameters, gun_damage_mult, gun_range_mult, gun_firerate_mult)
+    end
+  end
+end
+
+-- Turrets (exclude enemy worms; handle artillery-turret.gun without double scaling)
 local turret_types = {"ammo-turret", "electric-turret", "fluid-turret", "turret", "artillery-turret"}
+local scaled_attack_params = {}
 for _, ttype in ipairs(turret_types) do
   if data.raw[ttype] then
     for _, turret in pairs(data.raw[ttype]) do
-      scale_attack_parameters(turret.attack_parameters, turret_damage_mult, turret_range_mult, turret_firerate_mult)
+      if not is_enemy_entity(turret) then
+        local ap = get_attack_parameters(turret)
+        if ap and not scaled_attack_params[ap] then
+          scaled_attack_params[ap] = true
+          scale_attack_parameters(ap, turret_damage_mult, turret_range_mult, turret_firerate_mult)
+        end
+        if ap and ap.range and turret.prepare_range and turret.prepare_range < ap.range and ap.range <= 250 then
+          turret.prepare_range = ap.range
+        end
+      end
     end
   end
 end
@@ -584,7 +742,9 @@ if data.raw["assembling-machine"] and data.raw["assembling-machine"]["assembling
   end
   if ov_assembler3_modules ~= 4 then
     as3.module_slots = ov_assembler3_modules
-    ensure_module_effects(as3)
+    if as3.module_slots > 0 then
+      ensure_module_effects(as3)
+    end
   end
 end
 
@@ -601,6 +761,9 @@ if data.raw["electric-turret"] and data.raw["electric-turret"]["laser-turret"] t
     if ov_laser_range ~= 24.0 then
       laser.attack_parameters.range = math.max((laser.attack_parameters.min_range or 0) + 0.1, ov_laser_range)
       update_beam_deliveries(laser.attack_parameters, laser.attack_parameters.range)
+      if laser.prepare_range and laser.prepare_range < laser.attack_parameters.range and laser.attack_parameters.range <= 250 then
+        laser.prepare_range = laser.attack_parameters.range
+      end
     end
     if ov_laser_damage ~= 1.0 then
       laser.attack_parameters.damage_modifier = ov_laser_damage
